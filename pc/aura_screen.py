@@ -48,6 +48,11 @@ for _f in ("IsWindowVisible", "IsIconic", "GetWindowTextLengthW"):
     getattr(user32, _f).argtypes = [HWND]
 user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(RECT)]
 user32.GetClassNameW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.ShowWindow.argtypes = [HWND, ctypes.c_int]
+user32.MoveWindow.argtypes = [HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL]
+user32.SetForegroundWindow.argtypes = [HWND]
+user32.GetForegroundWindow.restype = HWND
 user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
 dwm.DwmGetWindowAttribute.argtypes = [HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 
@@ -88,10 +93,9 @@ def echo_monitor(setting="auto"):
     return min(secondary, key=lambda m: (m["rect"][2] - m["rect"][0]) * (m["rect"][3] - m["rect"][1]))
 
 
-def windows_on(rect):
-    """Titles of the real application windows whose centre lies on the given monitor rectangle."""
-    found = []
-    l, t, r, b = rect
+def app_windows():
+    """Real application windows: {hwnd: (title, class, (l, t, r, b))} (no tool windows, shell, cloaked or minimised ones)."""
+    found = {}
 
     def cb(hwnd, lparam):
         try:
@@ -108,17 +112,58 @@ def windows_on(rect):
             user32.GetClassNameW(hwnd, cls, 256)
             if cls.value in SHELL_CLASSES:
                 return True
+            title = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title, 512)
             wr = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(wr))
-            cx, cy = (wr.left + wr.right) // 2, (wr.top + wr.bottom) // 2
-            if l <= cx < r and t <= cy < b:
-                found.append(cls.value)
+            found[hwnd or 0] = (title.value, cls.value, (wr.left, wr.top, wr.right, wr.bottom))
         except Exception:
             pass
         return True
 
     user32.EnumWindows(WNDENUMPROC(cb), 0)
     return found
+
+
+def windows_on(rect):
+    """Classes of the real application windows whose centre lies on the given monitor rectangle."""
+    l, t, r, b = rect
+    return [cls for (title, cls, (wl, wt, wr, wb)) in app_windows().values()
+            if l <= (wl + wr) // 2 < r and t <= (wt + wb) // 2 < b]
+
+
+def wait_new_window(before, name, timeout=12.0):
+    """The window an app just opened: a new one (the biggest, once things settle), else one titled like the app,
+    else the foreground window. Returns an hwnd or None."""
+    end = time.time() + timeout
+    first = None
+    while time.time() < end:
+        now = app_windows()
+        new = [h for h in now if h not in before]
+        if new:
+            first = first or time.time()
+            if time.time() - first >= 1.2:
+                break
+        time.sleep(0.4)
+    now = app_windows()
+    new = [h for h in now if h not in before]
+    if new:
+        return max(new, key=lambda h: (now[h][2][2] - now[h][2][0]) * (now[h][2][3] - now[h][2][1]))
+    q = name.lower()
+    for h, (title, cls, _) in now.items():
+        if q and q in title.lower():
+            return h
+    fg = user32.GetForegroundWindow()
+    return fg if fg in now else None
+
+
+def move_to(hwnd, rect):
+    """Put a window on a monitor and maximise it there."""
+    l, t, r, b = rect
+    user32.ShowWindow(hwnd, 9)                         # SW_RESTORE (a maximised window can't be moved)
+    user32.MoveWindow(hwnd, l + 20, t + 20, (r - l) - 40, (b - t) - 40, True)
+    user32.ShowWindow(hwnd, 3)                         # SW_MAXIMIZE: fills the Echo screen
+    user32.SetForegroundWindow(hwnd)
 
 
 class Screen:

@@ -87,6 +87,9 @@ final class Tools {
 
             a.put(fn("pc_open_app", "Open a program on the user's Windows PC (e.g. Spotify, Discord, Valorant, Calculator, Notepad, Settings, File Explorer). Windows is in English: prefer the English program name.",
                     props("name", "string", "program name"), "name"));
+            a.getJSONObject(a.length() - 1).getJSONObject("function").getJSONObject("parameters").getJSONObject("properties")
+                    .put("on_echo", new JSONObject().put("type", "boolean").put("description",
+                            "true when the user wants it on THIS display / 'your screen' / 'on the Echo' / 'zeig mir X': the program's window is moved onto the Echo's screen"));
             a.put(fn("pc_open_url", "Open a website in the browser on the user's PC.", props("url", "string", "full URL, e.g. https://www.youtube.com/results?search_query=..."), "url"));
             JSONObject pv = new JSONObject().put("type", "object").put("properties", new JSONObject()
                     .put("level", new JSONObject().put("type", "integer").put("description", "0-100"))
@@ -157,7 +160,9 @@ final class Tools {
                     return r;
                 }
                 case "music_status": host.showPlayer(); return host.music().status();
-                case "pc_open_app": host.status("PC…"); return pcOpen(a.optString("name"));
+                case "pc_open_app": host.status("PC…");
+                    if (a.optBoolean("on_echo", false)) return Pc.callWindows(cfg, "/open", new JSONObject().put("name", a.optString("name")).put("screen", "echo"));
+                    return pcOpen(a.optString("name"));
                 case "pc_open_url": host.status("PC…"); return pc("/url", new JSONObject().put("url", a.optString("url")));
                 case "pc_volume": {
                     JSONObject b = new JSONObject();

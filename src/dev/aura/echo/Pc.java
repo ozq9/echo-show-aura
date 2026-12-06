@@ -14,6 +14,7 @@ final class Pc {
     private Pc() {}
 
     private static volatile String working;   // the candidate that answered last
+    static volatile String windowsBase;       // the Windows helper (set by PcFeed), for things only Windows can do
 
     static boolean configured(Config cfg) { return !cfg.pcUrl.isEmpty() && !cfg.pcKey.isEmpty(); }
 
@@ -99,6 +100,27 @@ final class Pc {
         while (in != null && (n = in.read(b)) > 0 && bo.size() < 4_000_000) bo.write(b, 0, n);
         if (in != null) in.close();
         return bo.toByteArray();
+    }
+
+    /** Like call(), but only to the Windows helper (e.g. putting a program on the Echo monitor). */
+    static String callWindows(Config cfg, String path, JSONObject body) {
+        String base = windowsBase;
+        if (base == null) return "error: the Windows PC is not reachable";
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + path).openConnection();
+            c.setConnectTimeout(2500); c.setReadTimeout(30000);
+            c.setRequestProperty("X-Aura-Key", cfg.pcKey);
+            c.setRequestMethod("POST"); c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (java.io.OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
+            String r = new String(bytes(c), StandardCharsets.UTF_8);
+            return new JSONObject(r).optBoolean("ok") ? r : "error: " + r;
+        } catch (Exception e) {
+            return "error: " + e.getMessage();
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     /** JSON request; returns the body, or "error: …" (never throws). */

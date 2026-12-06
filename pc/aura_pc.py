@@ -4,6 +4,7 @@ volume and lock / sleep this PC. Only answers requests from the home network tha
 
 Endpoints (POST, JSON body, header X-Aura-Key):
   /open    {"name": "spotify"}          start an installed program (Start menu apps, incl. Store apps)
+           {"name": "discord", "screen": "echo"}   ...and move its window onto the Echo monitor (Windows)
   /url     {"url": "https://..."}       open a website in the default browser
   /volume  {"level": 0-100} | {"mute": true} | {"change": +10/-10}
   /power   {"action": "lock" | "sleep"}
@@ -219,6 +220,25 @@ def open_app(name):
     return {"ok": True, "opened": title}
 
 
+def open_on_echo(name):
+    """Start a program and put its window on the Echo monitor (Windows only)."""
+    if not WIN or aura_screen is None:
+        return {"ok": False, "error": "showing programs on the Echo needs the Windows helper"}
+    hit, alts = find_app(name)
+    if not hit:
+        return {"ok": False, "error": "no matching program", "closest": alts}
+    mon = aura_screen.echo_monitor(CFG.get("echo_monitor", "auto"))
+    if mon is None:
+        return {"ok": False, "error": "no monitor is reserved for the Echo on the PC"}
+    before = set(aura_screen.app_windows())
+    open_app(name)
+    hwnd = aura_screen.wait_new_window(before, hit[0])
+    if not hwnd:
+        return {"ok": False, "error": "opened %s but found no window to move" % hit[0]}
+    aura_screen.move_to(hwnd, mon["rect"])
+    return {"ok": True, "opened": hit[0], "on": "echo screen"}
+
+
 # ------------------------------------------------------------------ volume / power
 
 KEYUP = 0x0002
@@ -412,7 +432,10 @@ class Handler(BaseHTTPRequestHandler):
             n = min(int(self.headers.get("Content-Length", 0)), 65536)
             body = json.loads(self.rfile.read(n) or b"{}")
             if self.path == "/open":
-                r = open_app(str(body.get("name", "")))
+                if body.get("screen") == "echo":
+                    r = open_on_echo(str(body.get("name", "")))
+                else:
+                    r = open_app(str(body.get("name", "")))
             elif self.path == "/url":
                 url = str(body.get("url", ""))
                 if not re.match(r"^https?://", url):

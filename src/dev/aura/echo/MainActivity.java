@@ -46,7 +46,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     private static final long CAPTION_LINGER_MS = 15 * 1000;
     /** Questions that can only be answered with fresh data: the first model call must use a tool. */
     private static final java.util.regex.Pattern NEEDS_LOOKUP = java.util.regex.Pattern.compile(
-            "(?iu)\\b(news|nachrichten|neues|neuigkeiten|schlagzeilen|gestern|heute|aktuell\\w*|gerade|neueste\\w*|letzte[nrs]?|wetter|regen\\w*|schnee|temperatur\\w*|ergebnis\\w*|tabelle|bundesliga|champions|liga|kurs|preis\\w*|kostet|aktie\\w*|bitcoin|börse|wahl\\w*|öffnungszeit\\w*|geöffnet|spiel\\w*|abspielen|spotify|musik|song|lied|playlist|pausier\\w*|nächste[nrs]?|überspring\\w*|öffne\\w*|starte?|mach\\w* .{0,20}(auf|an|zu)|pc|computer|rechner|sperr\\w*|play|pause|skip|open|launch|latest|today|yesterday|current\\w*|weather|score\\w*|price\\w*|stock\\w*|election\\w*)\\b");
+            "(?iu)\\b(news|nachrichten|neues|neuigkeiten|schlagzeilen|gestern|heute|aktuell\\w*|gerade|neueste\\w*|letzte[nrs]?|wetter|regen\\w*|schnee|temperatur\\w*|ergebnis\\w*|tabelle|bundesliga|champions|liga|kurs|preis\\w*|kostet|aktie\\w*|bitcoin|börse|wahl\\w*|öffnungszeit\\w*|geöffnet|spiel\\w*|abspielen|zeig\\w*|show\\w*|spotify|musik|song|lied|playlist|pausier\\w*|nächste[nrs]?|überspring\\w*|öffne\\w*|starte?|mach\\w* .{0,20}(auf|an|zu)|pc|computer|rechner|sperr\\w*|play|pause|skip|open|launch|latest|today|yesterday|current\\w*|weather|score\\w*|price\\w*|stock\\w*|election\\w*)\\b");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Config cfg;
@@ -219,7 +219,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         // PC notifications (Windows only; shown first while there are unread ones)
         notifView = new LinearLayout(this);
         notifView.setOrientation(LinearLayout.VERTICAL);
-        notifView.setPadding(40, 30, 20, 30);
+        notifView.setPadding(40, 66, 20, 24);
         notifView.setAlpha(0f); notifView.setVisibility(View.GONE);
         notifView.setOnClickListener(v -> dismissNotes());
         left.addView(notifView, new FrameLayout.LayoutParams(-1, -1));
@@ -341,7 +341,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     /** The resting screen: the music player while music is (or was just) on, else the clock. */
     private View home() {
         pruneNotes();
-        if (!notes.isEmpty()) return notifView;   // unread PC notifications come first
+        if (!notes.isEmpty() && !monitorOn) return notifView;   // unread PC notifications come first (not over the monitor)
         Music.State s = music == null ? null : music.state();
         long now = System.currentTimeMillis();
         if (s != null && s.ok && (s.playing || "echo".equals(s.output))) return player;
@@ -881,6 +881,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
                 + " 'lauter'/'leiser' while music plays means the music. It cannot search or pick songs: if asked for a specific song, say that you can only control what plays on the PC."
                 + " music_status tells what is playing. Controlling music shows the player; just confirm in a few words."
                 + " The user's Windows PC: pc_open_app opens programs, pc_open_url websites, pc_volume and pc_power control it. Only act on the PC when the user clearly asks."
+                + " pc_open_app with on_echo=true puts the program's window on this display (the Echo is the PC's second monitor): use it for 'öffne Discord auf deinem Bildschirm', 'zeig mir Discord', 'open Discord on your screen', 'auf dem Echo'."
+                + " Without such a hint open it on the PC itself."
                 + " After an action just confirm in a few words; if a tool returns an error, say plainly what is wrong."
                 + " Never say that you are looking something up or that you fetched something; just give the answer."
                 + (cfg.extraPrompt.isEmpty() ? "" : " " + cfg.extraPrompt);
@@ -936,7 +938,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         while (notes.size() > 12) notes.remove(notes.size() - 1);
         renderNotes();
         boolean resting = state == OrbView.IDLE && card.getVisibility() != View.VISIBLE && caption.getVisibility() != View.VISIBLE;
-        if (resting || notifView.getVisibility() == View.VISIBLE) showOnly(notifView);
+        if (!monitorOn && (resting || notifView.getVisibility() == View.VISIBLE)) showOnly(notifView);
     }
 
     private static List<PcFeed.Note> reversed(List<PcFeed.Note> l) { List<PcFeed.Note> r = new ArrayList<>(l); Collections.reverse(r); return r; }
@@ -1003,6 +1005,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         if (base == null) { showError(de() ? "Der PC ist nicht erreichbar" : "The PC is not reachable"); return; }
         if (monitorOn) return;
         monitorOn = true; monitorAuto = auto; emptyPolls = 0;
+        if (!notes.isEmpty()) { notes.clear(); renderNotes(); }
         updateMuteUi();
         mstream = new MonitorStream(cfg, base, !auto, new MonitorStream.Sink() {
             @Override public void frame(Bitmap b) { ui.post(() -> { if (monitorOn) monitorImg.setImageBitmap(b); }); }

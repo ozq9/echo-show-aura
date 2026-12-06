@@ -74,6 +74,7 @@ final class PcFeed {
                 JSONObject j = new JSONObject(new String(read(h.getInputStream()), StandardCharsets.UTF_8));
                 if (!"windows".equals(j.optString("os"))) continue;
                 windowsUrl = u;
+                Pc.windowsBase = u;
                 up = true;
                 last = j.optLong("last", last);
                 JSONArray arr = j.optJSONArray("notifications");
@@ -98,6 +99,7 @@ final class PcFeed {
         }
         if (!up) {
             windowsUrl = null;
+            Pc.windowsBase = null;
             if (wasUp) listener.onPcLost();
             last = -1;   // the helper restarted or the PC slept: start fresh, never replay old notifications
         }
