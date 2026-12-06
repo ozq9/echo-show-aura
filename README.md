@@ -93,3 +93,18 @@ The signing keystore is generated on first build (`aura.keystore`, git-ignored) 
 ## PC companion (`pc/`)
 `aura_pc.py` + `aura_media.py`: small HTTP server on the PC for media control / audio streaming to the Echo.
 It generates its own secret key into `aura_pc.json` on first run (`--print-key` shows it).
+
+### Windows or Linux
+The helper runs on both; the Echo picks whichever PC answers. List both in `pc_url` (comma separated, the same `pc_key` on both, copy it into each `aura_pc.json` or into the Echo config):
+`"pc_url": "http://192.168.178.20:8765, http://192.168.178.111:8765"`
+
+- **Windows**: `pip install winrt-Windows.Media.Control winrt-Windows.Storage.Streams soundcard numpy pycaw`, then `python aura_pc.py`.
+- **Linux** (needs no pip packages): `sudo apt install playerctl pulseaudio-utils` (PulseAudio or PipeWire), then `python3 aura_pc.py`.
+  Apps come from `.desktop` launchers, music from MPRIS (Spotify, browsers, VLC ...), lock = `loginctl lock-session`, sleep = `systemctl suspend`.
+  Autostart: copy `pc/aura-pc.service` to `~/.config/systemd/user/` (fix the path inside), then `systemctl --user enable --now aura-pc`.
+
+### Wallpaper, listening button, Linux build
+- Optional wallpaper: put a 960×480 `wallpaper.jpg` into the files dir (`adb push wallpaper.jpg /sdcard/Android/data/dev.aura.echo/files/`); without it the flat Clay color is used.
+- Tapping the orb starts/ends listening; a tap anywhere else only stops an alarm or cancels a running answer.
+- `./build-linux.sh` builds on Linux (apt: `aapt apksigner zipalign android-sdk-platform-23`, plus `deps/lib/r8.jar` from Google Maven for D8).
+  The first Linux build is signed with a new keystore, so an APK signed on Windows must be uninstalled once before installing.

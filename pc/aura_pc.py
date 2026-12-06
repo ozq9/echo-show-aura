@@ -1,6 +1,6 @@
 """
-Aura PC helper: lets the Echo Show assistant open programs and websites, change the volume and
-lock / sleep this PC. Only answers requests from the home network that carry the secret key.
+Aura PC helper (Windows and Linux): lets the Echo Show assistant open programs and websites, change the
+volume and lock / sleep this PC. Only answers requests from the home network that carry the secret key.
 
 Endpoints (POST, JSON body, header X-Aura-Key):
   /open    {"name": "spotify"}          start an installed program (Start menu apps, incl. Store apps)
@@ -10,11 +10,17 @@ Endpoints (POST, JSON body, header X-Aura-Key):
   /ping    (GET)                        health check
   /media, /media/cover, /output, /stream  music player, see aura_media.py
 """
-import ctypes, difflib, hmac, ipaddress, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, webbrowser
+import ctypes, difflib, glob, hmac, ipaddress, json, os, re, secrets, socket, subprocess, sys, threading, time, unicodedata, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+WIN = sys.platform == "win32"
+NOWINDOW = 0x08000000 if WIN else 0      # subprocess creationflags: no console window on Windows
+
 try:
-    import aura_media           # needs: pip install winrt-Windows.Media.Control winrt-Windows.Storage.Streams soundcard numpy pycaw
+    if WIN:       # needs: pip install winrt-Windows.Media.Control winrt-Windows.Storage.Streams soundcard numpy pycaw
+        import aura_media
+    else:         # needs: playerctl, pactl, parec (apt install playerctl pulseaudio-utils)
+        import aura_media_linux as aura_media
 except Exception as _e:         # the rest of the helper keeps working without it
     aura_media = None
     _media_error = str(_e)
@@ -63,21 +69,58 @@ def norm(s):
 
 
 def apps():
-    """All Start menu apps as (name, AppID); cached for 10 minutes."""
+    """All Start menu apps (Windows) / .desktop launchers (Linux) as (name, AppID); cached for 10 minutes."""
     global _apps, _apps_at
     with _lock:
         if _apps and time.time() - _apps_at < 600:
             return _apps
-        out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                              "Get-StartApps | ConvertTo-Json -Compress"],
-                             capture_output=True, text=True, encoding="utf-8",
-                             creationflags=0x08000000, timeout=30).stdout
-        data = json.loads(out or "[]")
-        if isinstance(data, dict):
-            data = [data]
-        _apps = [(a["Name"], a["AppID"]) for a in data if a.get("Name") and a.get("AppID")]
+        if WIN:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "Get-StartApps | ConvertTo-Json -Compress"],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 creationflags=NOWINDOW, timeout=30).stdout
+            data = json.loads(out or "[]")
+            if isinstance(data, dict):
+                data = [data]
+            _apps = [(a["Name"], a["AppID"]) for a in data if a.get("Name") and a.get("AppID")]
+        else:
+            _apps = linux_apps()
         _apps_at = time.time()
         return _apps
+
+
+def linux_apps():
+    """Visible .desktop launchers as (Name, desktop-file id)."""
+    home = os.path.expanduser("~")
+    dirs = [os.path.join(os.environ.get("XDG_DATA_HOME", home + "/.local/share"), "applications")]
+    dirs += [os.path.join(d, "applications") for d in
+             os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")]
+    dirs += [home + "/.local/share/flatpak/exports/share/applications",
+             "/var/lib/flatpak/exports/share/applications", "/var/lib/snapd/desktop/applications"]
+    seen, out = set(), []
+    for d in dirs:
+        for path in glob.glob(os.path.join(d, "**", "*.desktop"), recursive=True):
+            did = os.path.relpath(path, d).replace(os.sep, "-")
+            if did in seen:
+                continue
+            seen.add(did)
+            name, hidden, in_entry = None, False, False
+            try:
+                for line in open(path, encoding="utf-8", errors="replace"):
+                    line = line.strip()
+                    if line.startswith("["):
+                        in_entry = line == "[Desktop Entry]"
+                    elif in_entry and line.startswith("Name=") and name is None:
+                        name = line[5:]
+                    elif in_entry and line in ("NoDisplay=true", "Hidden=true"):
+                        hidden = True
+                    elif in_entry and line.startswith("Type=") and line != "Type=Application":
+                        hidden = True
+            except OSError:
+                continue
+            if name and not hidden:
+                out.append((name, did))
+    return out
 
 
 JUNK = ("uninstall", "deinstall", "readme", "help", "hilfe", "documentation", "website", "release notes")
@@ -94,12 +137,37 @@ ALIASES = {   # German / spoken names -> Windows (English UI) names
     "valo": "valorant", "lol": "league of legends", "epic": "epic games launcher", "nvidia": "nvidia app",
 }
 
+LINUX_ALIASES = {   # spoken names -> likely names of Linux apps (first one that is installed wins)
+    "rechner": ["calculator", "kcalc", "gnome calculator"], "taschenrechner": ["calculator", "kcalc"],
+    "einstellungen": ["system settings", "settings"], "editor": ["kate", "text editor", "gedit", "kwrite"],
+    "texteditor": ["kate", "text editor", "gedit"], "dateien": ["dolphin", "files", "nautilus"],
+    "datei explorer": ["dolphin", "files", "nautilus"], "explorer": ["dolphin", "files", "nautilus"],
+    "browser": ["firefox", "chromium", "brave", "google chrome", "vivaldi"],
+    "edge": ["microsoft edge", "firefox"], "kamera": ["camera", "webcam", "cheese"],
+    "fotos": ["gwenview", "photos", "image viewer"], "bilder": ["gwenview", "photos"],
+    "uhr": ["clock", "clocks"], "kalender": ["korganizer", "calendar"],
+    "terminal": ["konsole", "terminal", "gnome terminal"], "eingabeaufforderung": ["konsole", "terminal"],
+    "cmd": ["konsole", "terminal"], "task manager": ["system monitor", "plasma system monitor"],
+    "aufgabenverwaltung": ["system monitor"], "vs code": ["visual studio code", "code"],
+    "vscode": ["visual studio code", "code"], "code": ["visual studio code"], "store": ["discover", "software"],
+}
+
 
 def find_app(query):
-    q = norm(query)
-    q = ALIASES.get(q, q)
-    if not q:
+    q0 = norm(query)
+    if not q0:
         return None, []
+    if WIN:
+        return _find(ALIASES.get(q0, q0))
+    for q in [q0] + LINUX_ALIASES.get(q0, []):   # Linux: try the spoken name, then its usual app names
+        hit, alts = _find(q, 70 if q != q0 else 45)
+        if hit:
+            return hit, alts
+    return None, alts
+
+
+def _find(q, minimum=45):
+    q = norm(q)
     cands = [(n, i) for n, i in apps() if not any(j in n.lower() for j in JUNK)]
     scored = []
     for n, i in cands:
@@ -119,7 +187,7 @@ def find_app(query):
         scored.append((s, n, i))
     scored.sort(reverse=True)
     best = scored[0] if scored else None
-    if not best or best[0] < 45:
+    if not best or best[0] < minimum:
         return None, [n for _, n, _ in scored[:5]]
     return (best[1], best[2]), [n for _, n, _ in scored[:5]]
 
@@ -129,7 +197,11 @@ def open_app(name):
     if not hit:
         return {"ok": False, "error": "no matching program", "closest": alts}
     title, appid = hit
-    subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + appid], creationflags=0x08000000)
+    if WIN:
+        subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + appid], creationflags=NOWINDOW)
+    else:
+        subprocess.Popen(["gtk-launch", appid.removesuffix(".desktop")], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "opened": title}
 
 
@@ -146,7 +218,24 @@ def press(vk, times=1):
         time.sleep(0.01)
 
 
+def volume_linux(body):
+    def pactl(*a):
+        return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=5).stdout
+    if "mute" in body:
+        pactl("set-sink-mute", "@DEFAULT_SINK@", "toggle")
+        return {"ok": True, "mute": "toggled"}
+    if "change" in body:
+        d = int(round(float(body["change"])))
+        pactl("set-sink-volume", "@DEFAULT_SINK@", "%+d%%" % d)
+        return {"ok": True, "changed_by": d}
+    level = max(0, min(100, int(body.get("level", 50))))
+    pactl("set-sink-volume", "@DEFAULT_SINK@", "%d%%" % level)
+    return {"ok": True, "level": level}
+
+
 def volume(body):
+    if not WIN:
+        return volume_linux(body)
     if "mute" in body:
         press(VK_MUTE)
         return {"ok": True, "mute": "toggled"}
@@ -161,13 +250,27 @@ def volume(body):
 
 
 def power(action):
+    if not WIN:
+        if action == "lock":
+            subprocess.Popen(["loginctl", "lock-session"])
+            return {"ok": True, "done": "locked"}
+        if action == "sleep":
+            threading.Timer(1.5, lambda: subprocess.Popen(["systemctl", "suspend"])).start()
+            return {"ok": True, "done": "going to sleep"}
+        if action == "shutdown":
+            threading.Timer(1.5, lambda: subprocess.Popen(["systemctl", "poweroff"])).start()
+            return {"ok": True, "done": "shutting down"}
+        return {"ok": False, "error": "action must be lock, sleep or shutdown"}
     if action == "lock":
         ctypes.windll.user32.LockWorkStation()
         return {"ok": True, "done": "locked"}
     if action == "sleep":
         threading.Timer(1.5, lambda: ctypes.windll.powrprof.SetSuspendState(0, 1, 0)).start()
         return {"ok": True, "done": "going to sleep"}
-    return {"ok": False, "error": "action must be lock or sleep"}
+    if action == "shutdown":
+        subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=NOWINDOW)
+        return {"ok": True, "done": "shutting down"}
+    return {"ok": False, "error": "action must be lock, sleep or shutdown"}
 
 
 # ------------------------------------------------------------------ server
@@ -198,7 +301,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return self.send(403, {"ok": False, "error": "forbidden"})
         if self.path == "/ping":
-            return self.send(200, {"ok": True, "pc": os.environ.get("COMPUTERNAME", "")})
+            return self.send(200, {"ok": True, "pc": os.environ.get("COMPUTERNAME") or socket.gethostname(), "os": "windows" if WIN else "linux"})
         if self.path.startswith(("/media", "/stream")) and aura_media is None:
             return self.send(500, {"ok": False, "error": "music support not installed on the PC: " + _media_error})
         try:

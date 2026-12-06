@@ -93,8 +93,9 @@ final class Tools {
                     .put("change", new JSONObject().put("type", "integer").put("description", "relative change, e.g. 10 or -10"))
                     .put("mute", new JSONObject().put("type", "boolean").put("description", "true toggles mute")));
             a.put(fn("pc_volume", "Set the PC's system volume (not the Echo's). Give exactly one of level, change, mute.", pv));
-            a.put(fn("pc_power", "Lock the PC screen or put the PC to sleep.", new JSONObject().put("type", "object").put("properties", new JSONObject()
-                    .put("action", new JSONObject().put("type", "string").put("enum", new JSONArray().put("lock").put("sleep")))).put("required", new JSONArray().put("action"))));
+            a.put(fn("pc_power", "Lock the PC screen, put the PC to sleep, or shut it down (shutdown only when the user clearly asks for it).", new JSONObject().put("type", "object").put("properties", new JSONObject()
+                    .put("action", new JSONObject().put("type", "string").put("enum", new JSONArray().put("lock").put("sleep").put("shutdown")))).put("required", new JSONArray().put("action"))));
+            a.put(fn("pc_wake", "Wake the user's PC from sleep or switch it on (Wake-on-LAN). Use when the PC is off or asleep, or when the user asks to wake / turn on the PC.", new JSONObject().put("type", "object").put("properties", new JSONObject())));
         } catch (Exception ignored) {}
         return a;
     }
@@ -163,6 +164,7 @@ final class Tools {
                     if (a.has("mute")) b.put("mute", true); else if (a.has("change")) b.put("change", a.optInt("change")); else b.put("level", a.optInt("level", 50));
                     return pc("/volume", b);
                 }
+                case "pc_wake": host.status("PC…"); return Pc.wake(cfg);
                 case "pc_power": return pc("/power", new JSONObject().put("action", a.optString("action")));
                 default: return "error: unknown tool " + name;
             }

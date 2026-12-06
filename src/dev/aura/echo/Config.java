@@ -16,6 +16,7 @@ final class Config {
     String fishVoice = "88b18e0d81474a0ca08e2ea6f9df5ff4";   // Fish Audio voice id ("Christa deutsch"); "" = default voice
     double fishTemperature = 0.5;   // lower = steadier, more consistent delivery
     String pcUrl = "";              // AuraPC helper, e.g. "http://192.168.178.111:8765" (comma-separated candidates allowed)
+    String pcMac = "";              // MAC address(es) of the PC(s) for Wake-on-LAN, comma-separated
     String pcKey = "";              // the key from AuraPC/aura_pc.json
     boolean englishTags = true;     // LLM marks English words with <en>…</en>; Fish gets an inline "say this in English" cue
     String lang = "de";             // UI / news / weather / wikipedia language
@@ -57,6 +58,7 @@ final class Config {
             cfg.englishTags = j.optBoolean("english_tags", cfg.englishTags);
             cfg.pcUrl = j.optString("pc_url", cfg.pcUrl);
             cfg.pcKey = j.optString("pc_key", cfg.pcKey);
+            cfg.pcMac = j.optString("pc_mac", cfg.pcMac);
             cfg.lang = j.optString("lang", cfg.lang);
             cfg.sttLanguage = j.optString("stt_language", cfg.sttLanguage);
             if (j.has("wake_words")) cfg.wakeWords = AudioEngine.parseWords(j.optJSONArray("wake_words"));

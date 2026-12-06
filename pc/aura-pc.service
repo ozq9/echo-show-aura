@@ -1,0 +1,10 @@
+[Unit]
+Description=Aura PC helper for the Echo Show
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/Code/echo-show-aura/pc/aura_pc.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

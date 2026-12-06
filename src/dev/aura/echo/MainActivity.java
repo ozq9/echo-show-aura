@@ -108,6 +108,17 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Clay.VIEW);
+        // optional wallpaper: <files dir>/wallpaper.jpg (adb push it; same picture as the Linux desktop)
+        File wpFile = new File(getExternalFilesDir(null), "wallpaper.jpg");
+        if (wpFile.exists()) {
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(wpFile.getAbsolutePath());
+            if (bmp != null) {
+                android.widget.ImageView bg = new android.widget.ImageView(this);
+                bg.setImageBitmap(bmp);
+                bg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                root.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+            }
+        }
 
         // ---- right: orb + status chip
         FrameLayout right = new FrameLayout(this);
@@ -194,7 +205,24 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         tp.setMargins(0, 22, 26, 0);
         root.addView(timerPill, tp);
 
-        root.setOnClickListener(v -> onTap());
+        // Only the orb starts listening; a tap anywhere else just stops an alarm / cancels a running turn.
+        root.setOnClickListener(v -> { if (alarmRinging || state != OrbView.IDLE) onTap(); });
+        orb.setOnTouchListener(new View.OnTouchListener() {
+            private boolean downOnOrb;
+            private boolean onOrb(View v, android.view.MotionEvent e) {
+                float r = Math.min(v.getWidth(), v.getHeight()) * 0.2f * 1.7f;   // orb radius + finger margin
+                float dx = e.getX() - v.getWidth() / 2f, dy = e.getY() - v.getHeight() / 2f;
+                return dx * dx + dy * dy <= r * r;
+            }
+            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN: downOnOrb = onOrb(v, e); return downOnOrb;
+                    case android.view.MotionEvent.ACTION_UP: if (downOnOrb && onOrb(v, e)) onTap(); downOnOrb = false; return true;
+                    case android.view.MotionEvent.ACTION_CANCEL: downOnOrb = false; return true;
+                    default: return downOnOrb;
+                }
+            }
+        });
         root.setOnLongClickListener(v -> { showMenu(); return true; });
         card.setOnClickListener(v -> { if (state == OrbView.IDLE) showAmbient(); else onTap(); });
         setContentView(root);

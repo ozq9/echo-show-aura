@@ -56,6 +56,41 @@ final class Pc {
         throw new Exception("the PC is not reachable (off, asleep or AuraPC not running)" + (last == null ? "" : ": " + last.getMessage()));
     }
 
+    /** Wake-on-LAN: magic packet (6x FF + 16x MAC) as UDP broadcast, to every MAC in pc_mac. */
+    static String wake(Config cfg) {
+        if (cfg.pcMac == null || cfg.pcMac.trim().isEmpty()) return "error: Wake-on-LAN is not set up (pc_mac missing in config)";
+        int sent = 0;
+        try (java.net.DatagramSocket s = new java.net.DatagramSocket()) {
+            s.setBroadcast(true);
+            for (String m : cfg.pcMac.split("\\s*,\\s*")) {
+                String hex = m.replaceAll("[^0-9A-Fa-f]", "");
+                if (hex.length() != 12) continue;
+                byte[] mac = new byte[6];
+                for (int i = 0; i < 6; i++) mac[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+                byte[] p = new byte[102];
+                for (int i = 0; i < 6; i++) p[i] = (byte) 0xff;
+                for (int i = 0; i < 16; i++) System.arraycopy(mac, 0, p, 6 + i * 6, 6);
+                for (String ip : new String[]{"255.255.255.255", subnetBroadcast()})
+                    for (int port : new int[]{9, 7})
+                        for (int rep = 0; rep < 3; rep++)
+                            s.send(new java.net.DatagramPacket(p, p.length, java.net.InetAddress.getByName(ip), port));
+                sent++;
+            }
+        } catch (Exception e) {
+            return "error: " + e.getMessage();
+        }
+        return sent == 0 ? "error: pc_mac has no valid MAC address" : "{\"ok\":true,\"done\":\"wake signal sent, the PC needs a few seconds to start\"}";
+    }
+
+    private static String subnetBroadcast() {
+        try {
+            for (java.net.NetworkInterface n : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()))
+                for (java.net.InterfaceAddress a : n.getInterfaceAddresses())
+                    if (a.getBroadcast() != null && !n.isLoopback()) return a.getBroadcast().getHostAddress();
+        } catch (Exception ignored) {}
+        return "255.255.255.255";
+    }
+
     static byte[] bytes(HttpURLConnection c) throws Exception {
         int code = c.getResponseCode();
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
