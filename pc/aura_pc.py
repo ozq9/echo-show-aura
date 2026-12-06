@@ -8,6 +8,8 @@ Endpoints (POST, JSON body, header X-Aura-Key):
   /volume  {"level": 0-100} | {"mute": true} | {"change": +10/-10}
   /power   {"action": "lock" | "sleep"}
   /ping    (GET)                        health check
+  /poll    (GET ?after=<id>)            Windows: new PC notifications + whether a window sits on the Echo monitor
+  /screen  (GET ?mirror=1)              Windows: MJPEG stream of the monitor reserved for the Echo (aura_screen.py)
   /media, /media/cover, /output, /stream  music player, see aura_media.py
 """
 import ctypes, difflib, glob, hmac, ipaddress, json, os, re, secrets, socket, subprocess, sys, threading, time, unicodedata, webbrowser
@@ -24,6 +26,18 @@ try:
 except Exception as _e:         # the rest of the helper keeps working without it
     aura_media = None
     _media_error = str(_e)
+
+if WIN:
+    try:      # PC notifications and the Echo monitor (Windows only)
+        import aura_notify
+    except Exception as _e:
+        aura_notify = None
+    try:
+        import aura_screen
+    except Exception as _e:
+        aura_screen = None
+else:
+    aura_notify = aura_screen = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONF = os.path.join(HERE, "aura_pc.json")
@@ -273,6 +287,43 @@ def power(action):
     return {"ok": False, "error": "action must be lock, sleep or shutdown"}
 
 
+# ------------------------------------------------------------------ notifications / Echo monitor
+
+_feed = _screen = None
+
+
+def poll(path):
+    """One cheap request the Echo makes every few seconds."""
+    global _feed, _screen
+    out = {"ok": True, "os": "windows" if WIN else "linux"}
+    if not WIN:
+        return out
+    if _feed is None and aura_notify is not None and CFG.get("notifications", True):
+        def name_of(app_id):
+            for n, i in apps():
+                if i == app_id:
+                    return n
+            return None
+        _feed = aura_notify.Notifications(name_of, CFG.get("notify_ignore", []))
+    if _screen is None and aura_screen is not None and CFG.get("echo_screen", True):
+        _screen = aura_screen.Screen(CFG.get("echo_monitor", "auto"))
+    after = -1
+    m = re.search(r"after=(-?\d+)", path)
+    if m:
+        after = int(m.group(1))
+    try:
+        if _feed is not None:
+            out.update(_feed.poll(after))
+    except Exception as e:
+        out["notifications_error"] = str(e)
+    try:
+        if _screen is not None:
+            out["screen"] = _screen.status()
+    except Exception as e:
+        out["screen"] = {"available": False, "occupied": False, "error": str(e)}
+    return out
+
+
 # ------------------------------------------------------------------ server
 
 def allowed_ip(ip):
@@ -302,6 +353,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {"ok": False, "error": "forbidden"})
         if self.path == "/ping":
             return self.send(200, {"ok": True, "pc": os.environ.get("COMPUTERNAME") or socket.gethostname(), "os": "windows" if WIN else "linux"})
+        if self.path.startswith("/poll"):
+            return self.send(200, poll(self.path))
+        if self.path.startswith("/screen"):
+            if _screen is None:
+                poll("/poll")
+            if _screen is None:
+                return self.send(404, {"ok": False, "error": "Echo monitor is Windows only"})
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                log("screen to %s started" % self.client_address[0])
+                _screen.stream(self.wfile, mirror="mirror=1" in self.path)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+            except Exception as e:
+                log("screen error: %s" % e)
+            log("screen to %s ended" % self.client_address[0])
+            return
         if self.path.startswith(("/media", "/stream")) and aura_media is None:
             return self.send(500, {"ok": False, "error": "music support not installed on the PC: " + _media_error})
         try:

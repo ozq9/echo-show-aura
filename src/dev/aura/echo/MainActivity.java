@@ -57,6 +57,18 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     private PlayerView player;
     private long lastPlayingAt, playerOpenedAt;
 
+    // PC notifications, mute, Echo monitor
+    private static final long NOTE_LIFETIME_MS = 10 * 60 * 1000;
+    private PcFeed feed;
+    private final List<PcFeed.Note> notes = new ArrayList<>();
+    private LinearLayout notifView;
+    private boolean muted;
+    private TextView muteBtn, monitorChip;
+    private ImageView monitorImg;
+    private MonitorStream mstream;
+    private boolean monitorOn, monitorAuto, monitorDismissed;
+    private int emptyPolls;
+
     // views
     private OrbView orb;
     private View ambient, caption;
@@ -87,8 +99,16 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         music = new Music(this, cfg, this);
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+        muted = getSharedPreferences("aura", MODE_PRIVATE).getBoolean("muted", false);
         startEngine();
+        if (muted) { engine.pause(); updateMuteUi(); }
         if (cfg.error != null) showError(cfg.error);
+        feed = new PcFeed(cfg, new PcFeed.Listener() {
+            @Override public void onNotes(List<PcFeed.Note> fresh) { ui.post(() -> addNotes(fresh)); }
+            @Override public void onScreen(boolean available, boolean occupied) { ui.post(() -> onMonitorStatus(available, occupied)); }
+            @Override public void onPcLost() { ui.post(() -> { if (monitorOn) exitMonitor(false); }); }
+        });
+        feed.start();
         tick();
         refreshWeather();
     }
@@ -196,6 +216,38 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         player.setAlpha(0f); player.setVisibility(View.GONE);
         left.addView(player, new FrameLayout.LayoutParams(-1, -1));
 
+        // PC notifications (Windows only; shown first while there are unread ones)
+        notifView = new LinearLayout(this);
+        notifView.setOrientation(LinearLayout.VERTICAL);
+        notifView.setPadding(40, 30, 20, 30);
+        notifView.setAlpha(0f); notifView.setVisibility(View.GONE);
+        notifView.setOnClickListener(v -> dismissNotes());
+        left.addView(notifView, new FrameLayout.LayoutParams(-1, -1));
+
+        // Echo monitor: the PC's second monitor, full screen (shown by aura "Bildschirm" or when a window is dragged onto it)
+        monitorImg = new ImageView(this);
+        monitorImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        monitorImg.setBackgroundColor(0xFF000000);
+        monitorImg.setVisibility(View.GONE);
+        root.addView(monitorImg, new FrameLayout.LayoutParams(-1, -1));
+        monitorChip = text(14, Clay.TEXT, regular);
+        monitorChip.setBackground(Clay.pill(Clay.WINDOW, Clay.LINE));
+        monitorChip.setPadding(18, 7, 20, 8);
+        monitorChip.setVisibility(View.GONE);
+        FrameLayout.LayoutParams mcp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        mcp.bottomMargin = 24;
+        root.addView(monitorChip, mcp);
+
+        // mute button (top-left): tap to mute / unmute the microphone
+        muteBtn = text(14, Clay.MUTED, medium);
+        muteBtn.setBackground(Clay.pill(Clay.WINDOW, Clay.LINE));
+        muteBtn.setPadding(18, 7, 20, 8);
+        muteBtn.setOnClickListener(v -> setMuted(!muted));
+        FrameLayout.LayoutParams mbp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        mbp.setMargins(18, 18, 0, 0);
+        root.addView(muteBtn, mbp);
+        updateMuteUi();
+
         // timer pill (top-right)
         timerPill = text(16, Clay.TEXT, medium);
         timerPill.setBackground(Clay.pill(Clay.SELECTION, Clay.ACCENT));
@@ -238,11 +290,17 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     /** Status chip under the orb; a clay dot marks "active" states. */
     private void setHint(String s, boolean dot) {
-        if (!dot) { hintView.setText(s); return; }
-        android.text.SpannableString sp = new android.text.SpannableString("●  " + s);
-        sp.setSpan(new android.text.style.ForegroundColorSpan(Clay.ACCENT), 0, 1, 0);
-        sp.setSpan(new android.text.style.RelativeSizeSpan(0.8f), 0, 1, 0);
-        hintView.setText(sp);
+        if (!dot) hintView.setText(s);
+        else {
+            android.text.SpannableString sp = new android.text.SpannableString("●  " + s);
+            sp.setSpan(new android.text.style.ForegroundColorSpan(Clay.ACCENT), 0, 1, 0);
+            sp.setSpan(new android.text.style.RelativeSizeSpan(0.8f), 0, 1, 0);
+            hintView.setText(sp);
+        }
+        if (monitorChip != null) {   // the orb is hidden behind the monitor picture: show the assistant's state in a chip
+            monitorChip.setText(hintView.getText());
+            monitorChip.setVisibility(monitorOn && monitorImg.getVisibility() == View.VISIBLE && state != OrbView.IDLE ? View.VISIBLE : View.GONE);
+        }
     }
 
     /** "⏱ 4:59  Nudeln" with a clay dot in front. */
@@ -264,9 +322,12 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     /** Exactly one of ambient / caption / card is visible on the left. */
     private void showOnly(View v) {
-        if (music != null) music.setActive(v == player);
-        for (View x : new View[]{ambient, caption, card, player}) {
-            if (x == v) {
+        // while the Echo monitor is on, the resting screens (clock / player) give way to the PC picture
+        boolean mon = monitorOn && (v == ambient || v == player);
+        setMonitorVisible(mon);
+        if (music != null) music.setActive(v == player && !mon);
+        for (View x : new View[]{ambient, caption, card, player, notifView}) {
+            if (x == v && !mon) {
                 if (x.getVisibility() != View.VISIBLE) { x.setAlpha(0f); x.setTranslationY(12); x.setVisibility(View.VISIBLE); }
                 x.animate().alpha(1f).translationY(0).setDuration(260).start();
             } else if (x.getVisibility() == View.VISIBLE) {
@@ -279,6 +340,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     /** The resting screen: the music player while music is (or was just) on, else the clock. */
     private View home() {
+        pruneNotes();
+        if (!notes.isEmpty()) return notifView;   // unread PC notifications come first
         Music.State s = music == null ? null : music.state();
         long now = System.currentTimeMillis();
         if (s != null && s.ok && (s.playing || "echo".equals(s.output))) return player;
@@ -363,13 +426,15 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             case OrbView.SPEAKING:  setHint(de() ? "Tippen zum Stoppen" : "Tap to stop", false); break;
             default:
                 if (alarmRinging) setHint(de() ? "Tippen, um den Alarm zu stoppen" : "Tap to stop alarm", true);
+                else if (muted) setHint(de() ? "Stumm – hört nicht zu" : "Muted – not listening", false);
                 else if ("ready".equals(wakeStatus)) setHint(de() ? "Sag „" + cfg.name + "“" : "Say “" + cfg.name + "”", false);
                 else setHint(de() ? "Tippen zum Sprechen" : "Tap to talk", false);
         }
         if (s != OrbView.LISTENING) orb.setLevel(0);
         if (music != null) music.duck(s == OrbView.LISTENING || s == OrbView.THINKING || s == OrbView.SPEAKING);
         if (engine != null) {
-            if (s == OrbView.IDLE || s == OrbView.ERROR) engine.listenForWake();
+            if (muted) engine.pause();   // muted: the microphone stays deaf until the mute button is tapped
+            else if (s == OrbView.IDLE || s == OrbView.ERROR) engine.listenForWake();
             else if (s == OrbView.THINKING || s == OrbView.SPEAKING) engine.pause();
         }
         if (s == OrbView.IDLE) {
@@ -561,8 +626,21 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             heard = stripWake(heard);
             if (heard.isEmpty()) { ui.post(() -> { resetCaptionStyle(); setState(OrbView.IDLE); }); return; }
             String low = heard.toLowerCase(Locale.ROOT).replaceAll("[^a-zäöüß ]", "").trim();
-            if (low.matches("stopp?|halt|abbrechen|vergiss es|never ?mind|cancel|ruhe|sei still|danke|thanks|thank you")) {
-                ui.post(() -> { stopAlarm(); setState(OrbView.IDLE); }); return;
+            // local commands: no model round trip
+            if (low.matches("(mikro(fon)? )?(stumm( ?schalten)?|mute|stummschaltung|mikro(fon)? aus|sei stumm)( bitte)?")) {
+                ui.post(() -> { resetCaptionStyle(); setMuted(true); }); return;
+            }
+            if (low.matches("(zurück )?(zum |zur |ins |in das |go to |back to )?(haupt ?men(ü|ue|u)|main ?menu|startbildschirm|home ?screen|startseite)( bitte)?")) {
+                ui.post(() -> { resetCaptionStyle(); setState(OrbView.IDLE); exitMonitor(true); }); return;
+            }
+            if (low.matches("(zeig |zeige |öffne |starte? |show |open )?(den |meinen |the |my )?(pc ?)?(bildschirm|monitor|screen)( an| auf| bitte)*")) {
+                ui.post(() -> { resetCaptionStyle(); setState(OrbView.IDLE); enterMonitor(false); }); return;
+            }
+            if (low.matches("(alle )?(benachrichtigungen|meldungen|notifications)( weg| löschen| schließen| ausblenden| schliessen| clear| dismiss)|(lösche|schließe|clear|dismiss) (alle )?(benachrichtigungen|meldungen|notifications)")) {
+                ui.post(() -> { resetCaptionStyle(); setState(OrbView.IDLE); if (notes.isEmpty()) showAmbient(); else dismissNotes(); }); return;
+            }
+            if (low.matches("stopp?|halt|abbruch|abbrechen|brich ab|vergiss es|never ?mind|cancel|ruhe|sei still|danke|thanks|thank you")) {
+                ui.post(() -> { stopAlarm(); cancelAll(); }); return;
             }
             answer(heard, cancel);
         }, "aura-turn").start();
@@ -602,7 +680,9 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         switch (state) {
             case OrbView.LISTENING: engine.endCommand(); break;
             case OrbView.THINKING: case OrbView.SPEAKING: cancelAll(); break;
-            default: listen();
+            default:
+                if (muted) { setHint(de() ? "Stumm – oben links tippen zum Aktivieren" : "Muted – tap the mute button to listen", false); return; }
+                listen();
         }
     }
 
@@ -820,6 +900,141 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         } catch (Exception ignored) {}
     }
 
+    // ================================================================= mute
+
+    private void setMuted(boolean m) {
+        muted = m;
+        getSharedPreferences("aura", MODE_PRIVATE).edit().putBoolean("muted", m).apply();
+        updateMuteUi();
+        if (m) {
+            cancelTurn.set(true);
+            speaker.stop();
+            if (engine != null) engine.pause();
+        } else if (cfg.wakeChime) chime();
+        setState(OrbView.IDLE);   // re-arms (or silences) the wake word listener
+    }
+
+    private void updateMuteUi() {
+        if (muteBtn == null) return;
+        if (muted) {
+            android.text.SpannableString sp = new android.text.SpannableString("●  " + (de() ? "Stumm" : "Muted"));
+            sp.setSpan(new android.text.style.ForegroundColorSpan(Clay.ACCENT), 0, 1, 0);
+            muteBtn.setText(sp);
+            muteBtn.setTextColor(Clay.TEXT);
+            muteBtn.setAlpha(1f);
+        } else {
+            muteBtn.setText(de() ? "Stumm" : "Mute");
+            muteBtn.setTextColor(Clay.MUTED);
+            muteBtn.setAlpha(monitorOn ? 0.4f : 0.85f);
+        }
+    }
+
+    // ================================================================= PC notifications
+
+    private void addNotes(List<PcFeed.Note> fresh) {
+        notes.addAll(0, fresh.size() > 1 ? reversed(fresh) : fresh);
+        while (notes.size() > 12) notes.remove(notes.size() - 1);
+        renderNotes();
+        boolean resting = state == OrbView.IDLE && card.getVisibility() != View.VISIBLE && caption.getVisibility() != View.VISIBLE;
+        if (resting || notifView.getVisibility() == View.VISIBLE) showOnly(notifView);
+    }
+
+    private static List<PcFeed.Note> reversed(List<PcFeed.Note> l) { List<PcFeed.Note> r = new ArrayList<>(l); Collections.reverse(r); return r; }
+
+    private void pruneNotes() {
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        for (int i = notes.size() - 1; i >= 0; i--)
+            if (now - notes.get(i).shownAt > NOTE_LIFETIME_MS) { notes.remove(i); changed = true; }
+        if (changed) renderNotes();
+    }
+
+    private void dismissNotes() {
+        notes.clear();
+        renderNotes();
+        showAmbient();
+    }
+
+    private void renderNotes() {
+        notifView.removeAllViews();
+        if (notes.isEmpty()) return;
+        TextView head = text(14, Clay.MUTED, medium);
+        head.setText((de() ? "PC-Benachrichtigungen" : "PC notifications") + "  ·  " + notes.size());
+        head.setPadding(4, 0, 0, 12);
+        notifView.addView(head);
+        for (int i = 0; i < notes.size() && i < 3; i++) {
+            PcFeed.Note n = notes.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(22, 14, 22, 15);
+            row.setBackground(Clay.box(Clay.WINDOW, Clay.R_WINDOW, Clay.LINE));
+            TextView app = text(13, Clay.ACCENT, medium);
+            app.setText(n.app); app.setMaxLines(1); app.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(app);
+            TextView title = text(20, Clay.TEXT, regular);
+            title.setText(n.title); title.setMaxLines(1); title.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(title);
+            if (!n.body.isEmpty()) {
+                TextView body = text(15, Clay.MUTED, regular);
+                body.setText(n.body); body.setMaxLines(2); body.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(body);
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = 10;
+            notifView.addView(row, lp);
+        }
+        TextView foot = text(13, Clay.FAINT, regular);
+        foot.setText(de() ? "Tippen zum Schließen" : "Tap to dismiss");
+        foot.setPadding(4, 4, 0, 0);
+        notifView.addView(foot);
+    }
+
+    // ================================================================= Echo monitor (PC window mirror)
+
+    private void setMonitorVisible(boolean on) {
+        if (monitorImg == null) return;
+        monitorImg.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (!on) monitorChip.setVisibility(View.GONE);
+        orb.setVisibility(on ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    private void enterMonitor(boolean auto) {
+        String base = feed == null ? null : feed.windowsUrl();
+        if (base == null) { showError(de() ? "Der PC ist nicht erreichbar" : "The PC is not reachable"); return; }
+        if (monitorOn) return;
+        monitorOn = true; monitorAuto = auto; emptyPolls = 0;
+        updateMuteUi();
+        mstream = new MonitorStream(cfg, base, !auto, new MonitorStream.Sink() {
+            @Override public void frame(Bitmap b) { ui.post(() -> { if (monitorOn) monitorImg.setImageBitmap(b); }); }
+            @Override public void failed(String why) {
+                ui.post(() -> { if (monitorOn) { exitMonitor(false); showError((de() ? "Bildschirm: " : "Screen: ") + why); } });
+            }
+        });
+        showOnly(home());
+    }
+
+    /** dismiss: the user asked for the main menu - don't jump back in until the window has left the monitor. */
+    private void exitMonitor(boolean dismiss) {
+        if (dismiss && monitorOn) monitorDismissed = true;
+        if (!monitorOn) { if (dismiss) showAmbient(); return; }
+        monitorOn = false;
+        if (mstream != null) { mstream.stop(); mstream = null; }
+        monitorImg.setImageDrawable(null);
+        updateMuteUi();
+        showAmbient();
+    }
+
+    private void onMonitorStatus(boolean available, boolean occupied) {
+        if (!available) { emptyPolls = 0; monitorDismissed = false; return; }
+        if (occupied) {
+            emptyPolls = 0;
+            if (!monitorOn && !monitorDismissed) enterMonitor(true);
+        } else {
+            monitorDismissed = false;   // the window left: a new one dragged over opens the monitor again
+            if (monitorOn && monitorAuto && ++emptyPolls >= 2) exitMonitor(false);
+        }
+    }
+
     // ================================================================= alarm
 
     private void ringAlarm() {
@@ -853,6 +1068,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         cfg = Config.load(this);
         speaker.setConfig(cfg);
         music.setConfig(cfg);
+        if (feed != null) feed.setConfig(cfg);
         tools = new Tools(this, cfg, this);
         if (!old.wakeWords.equals(cfg.wakeWords) || !old.wakeModel.equals(cfg.wakeModel)) startEngine();
         else engine.setSilence(cfg.silenceSec);
@@ -938,6 +1154,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         super.onDestroy();
         speaker.shutdown();
         if (music != null) music.shutdown();
+        if (feed != null) feed.stop();
+        if (mstream != null) mstream.stop();
         if (engine != null) engine.shutdown();
         if (tone != null) tone.release();
     }
