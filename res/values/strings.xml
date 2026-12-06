@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Aura</string>
+    <string name="guard_desc">Keeps Aura as the home screen instead of the Amazon launcher.</string>
+</resources>

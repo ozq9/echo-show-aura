@@ -1,0 +1,10 @@
+build/
+*.apk
+aura.keystore
+*.jks
+deps/
+secrets/
+aura_pc.json
+*.log
+*.bak
+__pycache__/
