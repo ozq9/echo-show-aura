@@ -46,7 +46,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     private static final long CAPTION_LINGER_MS = 15 * 1000;
     /** Questions that can only be answered with fresh data: the first model call must use a tool. */
     private static final java.util.regex.Pattern NEEDS_LOOKUP = java.util.regex.Pattern.compile(
-            "(?iu)\\b(news|nachrichten|neues|neuigkeiten|schlagzeilen|gestern|heute|aktuell\\w*|gerade|neueste\\w*|letzte[nrs]?|wetter|regen\\w*|schnee|temperatur\\w*|ergebnis\\w*|tabelle|bundesliga|champions|liga|kurs|preis\\w*|kostet|aktie\\w*|bitcoin|börse|wahl\\w*|öffnungszeit\\w*|geöffnet|spiel\\w*|abspielen|zeig\\w*|show\\w*|spotify|musik|song|lied|playlist|pausier\\w*|nächste[nrs]?|überspring\\w*|öffne\\w*|starte?|mach\\w* .{0,20}(auf|an|zu)|pc|computer|rechner|sperr\\w*|play|pause|skip|open|launch|latest|today|yesterday|current\\w*|weather|score\\w*|price\\w*|stock\\w*|election\\w*)\\b");
+            "(?iu)\\b(news|nachrichten|neues|neuigkeiten|schlagzeilen|gestern|heute|aktuell\\w*|gerade|neueste\\w*|letzte[nrs]?|wetter|regen\\w*|schnee|temperatur\\w*|ergebnis\\w*|tabelle|bundesliga|champions|liga|kurs|preis\\w*|kostet|aktie\\w*|bitcoin|börse|wahl\\w*|öffnungszeit\\w*|geöffnet|spiel\\w*|timer|wecker|alarm|weck\\w*|erinner\\w*|stoppuhr|countdown|abspielen|zeig\\w*|show\\w*|spotify|musik|song|lied|playlist|pausier\\w*|nächste[nrs]?|überspring\\w*|öffne\\w*|starte?|mach\\w* .{0,20}(auf|an|zu)|pc|computer|rechner|sperr\\w*|play|pause|skip|open|launch|latest|today|yesterday|current\\w*|weather|score\\w*|price\\w*|stock\\w*|election\\w*)\\b");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Config cfg;
@@ -63,7 +63,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     private final List<PcFeed.Note> notes = new ArrayList<>();
     private LinearLayout notifView;
     private boolean muted;
-    private TextView muteBtn, monitorChip;
+    private MicView muteBtn;
+    private TextView monitorChip;
     private ImageView monitorImg;
     private MonitorStream mstream;
     private boolean monitorOn, monitorAuto, monitorDismissed;
@@ -84,7 +85,10 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     private volatile String lastSpoken = "";   // context for the next transcription
 
     // timer / alarm
-    private long timerEnd; private String timerLabel = "";
+    private static final class Timer { long at; String label = ""; boolean clock; }   // clock: an alarm-clock time, not a countdown
+    private final List<Timer> timers = new ArrayList<>();
+    private String ringLabel = "";
+    private int savedAlarmVol = -1;
     private boolean alarmRinging; private ToneGenerator tone;
 
     private final Runnable backToAmbient = this::showAmbient;
@@ -100,6 +104,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
         muted = getSharedPreferences("aura", MODE_PRIVATE).getBoolean("muted", false);
+        loadTimers();
         startEngine();
         if (muted) { engine.pause(); updateMuteUi(); }
         if (cfg.error != null) showError(cfg.error);
@@ -239,12 +244,10 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         root.addView(monitorChip, mcp);
 
         // mute button (top-left): tap to mute / unmute the microphone
-        muteBtn = text(14, Clay.MUTED, medium);
-        muteBtn.setBackground(Clay.pill(Clay.WINDOW, Clay.LINE));
-        muteBtn.setPadding(18, 7, 20, 8);
+        muteBtn = new MicView(this);
         muteBtn.setOnClickListener(v -> setMuted(!muted));
-        FrameLayout.LayoutParams mbp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        mbp.setMargins(18, 18, 0, 0);
+        FrameLayout.LayoutParams mbp = new FrameLayout.LayoutParams(MicView.SIZE, MicView.SIZE, Gravity.TOP | Gravity.END);
+        mbp.setMargins(0, 322, (330 - MicView.SIZE) / 2, 0);   // centred under the orb
         root.addView(muteBtn, mbp);
         updateMuteUi();
 
@@ -290,6 +293,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     /** Status chip under the orb; a clay dot marks "active" states. */
     private void setHint(String s, boolean dot) {
+        hintView.setVisibility(s.isEmpty() ? View.INVISIBLE : View.VISIBLE);   // empty = no chip at all
         if (!dot) hintView.setText(s);
         else {
             android.text.SpannableString sp = new android.text.SpannableString("●  " + s);
@@ -340,8 +344,6 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     /** The resting screen: the music player while music is (or was just) on, else the clock. */
     private View home() {
-        pruneNotes();
-        if (!notes.isEmpty() && !monitorOn) return notifView;   // unread PC notifications come first (not over the monitor)
         Music.State s = music == null ? null : music.state();
         long now = System.currentTimeMillis();
         if (s != null && s.ok && (s.playing || "echo".equals(s.output))) return player;
@@ -377,29 +379,24 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     }
 
     private void tick() {
+        try { tickBody(); }
+        catch (Throwable t) { Log.e("Aura", "tick", t); }   // one failure must never stop the clock, timers and alarms
+        ui.postDelayed(this::tick, 1000 - (System.currentTimeMillis() % 1000));
+    }
+
+    private void tickBody() {
         Date now = new Date();
         boolean h24 = DateFormat.is24HourFormat(this);
         Locale loc = cfg.lang.equals("de") ? Locale.GERMAN : Locale.getDefault();
         clock.setText(new SimpleDateFormat(h24 ? "HH:mm" : "h:mm", loc).format(now));
         date.setText(new SimpleDateFormat("EEEE, d. MMMM", loc).format(now));
         player.setClock(clock.getText().toString(), date.getText().toString());
-        if (timerEnd > 0) {
-            long left = timerEnd - System.currentTimeMillis();
-            if (left <= 0) { timerEnd = 0; ringAlarm(); }
-            else {
-                long s = (left + 999) / 1000;
-                String t = s >= 3600 ? String.format(Locale.US, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-                        : String.format(Locale.US, "%d:%02d", s / 60, s % 60);
-                setPill(t + (timerLabel.isEmpty() ? "" : "  ·  " + timerLabel));
-                timerPill.setVisibility(View.VISIBLE);
-            }
-        }
+        updateTimers();
         if (player.getVisibility() == View.VISIBLE) player.render();
         if (state == OrbView.IDLE && lastTurnAt > 0 && System.currentTimeMillis() - lastTurnAt > CONVO_RESET_MS) {
             synchronized (history) { history.clear(); }
             lastTurnAt = 0; lastSpoken = "";
         }
-        ui.postDelayed(this::tick, 1000 - (System.currentTimeMillis() % 1000));
     }
 
     private void refreshWeather() {
@@ -426,8 +423,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             case OrbView.SPEAKING:  setHint(de() ? "Tippen zum Stoppen" : "Tap to stop", false); break;
             default:
                 if (alarmRinging) setHint(de() ? "Tippen, um den Alarm zu stoppen" : "Tap to stop alarm", true);
-                else if (muted) setHint(de() ? "Stumm – hört nicht zu" : "Muted – not listening", false);
-                else if ("ready".equals(wakeStatus)) setHint(de() ? "Sag „" + cfg.name + "“" : "Say “" + cfg.name + "”", false);
+                else if (muted) setHint("", false);
+                else if ("ready".equals(wakeStatus)) setHint("", false);
                 else setHint(de() ? "Tippen zum Sprechen" : "Tap to talk", false);
         }
         if (s != OrbView.LISTENING) orb.setLevel(0);
@@ -438,6 +435,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             else if (s == OrbView.THINKING || s == OrbView.SPEAKING) engine.pause();
         }
         if (s == OrbView.IDLE) {
+            flushNotes();
             ui.removeCallbacks(backToAmbient);
             ui.postDelayed(backToAmbient, card.getVisibility() == View.VISIBLE ? CARD_LINGER_MS : CAPTION_LINGER_MS);
         }
@@ -559,10 +557,27 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         }, "aura-img").start();
     }
 
-    @Override public void setTimer(long seconds, String label) {
-        ui.post(() -> { timerLabel = label == null ? "" : label; timerEnd = System.currentTimeMillis() + seconds * 1000; });
+    @Override public void setTimer(long seconds, String label) { addTimer(System.currentTimeMillis() + seconds * 1000, label, false); }
+    @Override public void setAlarm(long atMillis, String label) { addTimer(atMillis, label, true); }
+    @Override public void cancelTimer() { ui.post(() -> { timers.clear(); saveTimers(); updateTimers(); stopAlarm(); }); }
+    @Override public String timersSummary() {
+        final String[] out = {""};
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        ui.post(() -> {
+            StringBuilder sb = new StringBuilder();
+            long now = System.currentTimeMillis();
+            for (Timer t : timers) {
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(t.clock ? "alarm at " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(t.at))
+                        : "timer " + Math.max(0, (t.at - now + 999) / 1000) + " s left");
+                if (!t.label.isEmpty()) sb.append(" (").append(t.label).append(")");
+            }
+            out[0] = sb.length() == 0 ? "no timers or alarms are set" : sb.toString();
+            done.countDown();
+        });
+        try { done.await(2, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        return out[0].isEmpty() ? "unknown" : out[0];
     }
-    @Override public void cancelTimer() { ui.post(() -> { timerEnd = 0; timerPill.setVisibility(View.GONE); stopAlarm(); }); }
     @Override public void setVolume(int v) {
         ui.post(() -> {
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -576,6 +591,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     @Override public void onWake() {
         ui.post(() -> {
+            if (muted) return;
             if (state != OrbView.IDLE && state != OrbView.ERROR) return;
             if (alarmRinging) stopAlarm();
             speaker.stop();
@@ -598,10 +614,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             if (state != OrbView.LISTENING || text.isEmpty()) return;
             String shown = stripWake(text);
             if (shown.isEmpty()) return;
-            queryView.setVisibility(View.GONE);
-            answerView.setTextColor(Clay.MUTED);
-            answerView.setText(shown + " …");
-            if (caption.getVisibility() != View.VISIBLE) showOnly(caption);
+            // live transcript is not shown any more (see answer()): only the orb reacts
         });
     }
 
@@ -681,7 +694,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             case OrbView.LISTENING: engine.endCommand(); break;
             case OrbView.THINKING: case OrbView.SPEAKING: cancelAll(); break;
             default:
-                if (muted) { setHint(de() ? "Stumm – oben links tippen zum Aktivieren" : "Muted – tap the mute button to listen", false); return; }
+                if (muted) return;   // tap the microphone icon to listen again
                 listen();
         }
     }
@@ -693,6 +706,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
     }
 
     private void listen() {
+        if (muted) return;   // also covers the automatic follow-up listening after a question
         if (cfg.error != null) { reloadConfig(); if (cfg.error != null) { showError(cfg.error); return; } }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showError(de() ? "Mikrofon-Berechtigung fehlt" : "Microphone permission missing"); return;
@@ -733,7 +747,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             resetCaptionStyle();
             queryView.setText("„" + q + "“");
             answerView.setText("");
-            if (card.getVisibility() == View.VISIBLE) showOnly(caption); else showCaption();
+            // no caption while talking: the screen keeps showing the clock / player / monitor (only an open card makes way)
+            if (card.getVisibility() == View.VISIBLE) showOnly(home());
         });
 
         final StringBuilder shownAll = new StringBuilder();
@@ -883,6 +898,8 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
                 + " The user's Windows PC: pc_open_app opens programs, pc_open_url websites, pc_volume and pc_power control it. Only act on the PC when the user clearly asks."
                 + " pc_open_app with on_echo=true puts the program's window on this display (the Echo is the PC's second monitor): use it for 'öffne Discord auf deinem Bildschirm', 'zeig mir Discord', 'open Discord on your screen', 'auf dem Echo'."
                 + " Without such a hint open it on the PC itself."
+                + " Timers and alarms: for 'in 10 Minuten', 'Timer auf 5 Minuten' call set_timer; for a clock time ('Wecker auf 7 Uhr', 'weck mich um 6:30') call set_alarm with 24h HH:mm;"
+                + " 'welche Timer laufen' -> list_timers; 'Timer löschen/abbrechen' -> cancel_timer. ALWAYS call the tool: never say a timer or alarm is set unless the tool confirmed it."
                 + " After an action just confirm in a few words; if a tool returns an error, say plainly what is wrong."
                 + " Never say that you are looking something up or that you fetched something; just give the answer."
                 + (cfg.extraPrompt.isEmpty() ? "" : " " + cfg.extraPrompt);
@@ -918,40 +935,82 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     private void updateMuteUi() {
         if (muteBtn == null) return;
-        if (muted) {
-            android.text.SpannableString sp = new android.text.SpannableString("●  " + (de() ? "Stumm" : "Muted"));
-            sp.setSpan(new android.text.style.ForegroundColorSpan(Clay.ACCENT), 0, 1, 0);
-            muteBtn.setText(sp);
-            muteBtn.setTextColor(Clay.TEXT);
-            muteBtn.setAlpha(1f);
-        } else {
-            muteBtn.setText(de() ? "Stumm" : "Mute");
-            muteBtn.setTextColor(Clay.MUTED);
-            muteBtn.setAlpha(monitorOn ? 0.4f : 0.85f);
+        muteBtn.setMuted(muted);
+        muteBtn.setAlpha(muted ? 1f : (monitorOn ? 0.4f : 0.85f));
+    }
+
+    /** Round microphone button; slashed and in the accent colour while muted. */
+    private static final class MicView extends View {
+        static final int SIZE = 60;
+        private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private boolean muted;
+
+        MicView(android.content.Context c) { super(c); setContentDescription("Mute"); }
+
+        void setMuted(boolean m) { muted = m; invalidate(); }
+
+        @Override protected void onDraw(android.graphics.Canvas c) {
+            float w = getWidth(), h = getHeight(), cx = w / 2f, cy = h / 2f;
+            p.setStyle(android.graphics.Paint.Style.FILL);
+            p.setColor(muted ? Clay.SELECTION : Clay.WINDOW);
+            c.drawCircle(cx, cy, w / 2f - 1.5f, p);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeWidth(1.5f);
+            p.setColor(muted ? Clay.ACCENT : Clay.LINE);
+            c.drawCircle(cx, cy, w / 2f - 1.5f, p);
+            p.setColor(muted ? Clay.TEXT : Clay.MUTED);
+            p.setStrokeWidth(3f);
+            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            android.graphics.RectF cap = new android.graphics.RectF(cx - 6, cy - 15, cx + 6, cy + 3);   // capsule
+            c.drawRoundRect(cap, 6, 6, p);
+            android.graphics.RectF cup = new android.graphics.RectF(cx - 11, cy - 9, cx + 11, cy + 10);  // cup around it
+            c.drawArc(cup, 20, 140, false, p);
+            c.drawLine(cx, cy + 10, cx, cy + 16, p);                                                     // stand
+            c.drawLine(cx - 6, cy + 16, cx + 6, cy + 16, p);
+            if (muted) {                                                                                  // slash
+                p.setColor(Clay.ACCENT);
+                p.setStrokeWidth(3.5f);
+                c.drawLine(cx - 15, cy - 15, cx + 15, cy + 17, p);
+            }
         }
     }
 
     // ================================================================= PC notifications
 
+    private final List<PcFeed.Note> pendingNotes = new ArrayList<>();
+    private final Runnable hideNotes = () -> { notes.clear(); renderNotes(); if (notifView.getVisibility() == View.VISIBLE) showAmbient(); };
+
+    /** A PC notification arrived: queue it, show it as soon as Aura is not busy. */
     private void addNotes(List<PcFeed.Note> fresh) {
-        notes.addAll(0, fresh.size() > 1 ? reversed(fresh) : fresh);
-        while (notes.size() > 12) notes.remove(notes.size() - 1);
-        renderNotes();
-        boolean resting = state == OrbView.IDLE && card.getVisibility() != View.VISIBLE && caption.getVisibility() != View.VISIBLE;
-        if (!monitorOn && (resting || notifView.getVisibility() == View.VISIBLE)) showOnly(notifView);
+        pendingNotes.addAll(fresh);
+        while (pendingNotes.size() > 12) pendingNotes.remove(0);
+        flushNotes();
     }
 
-    private static List<PcFeed.Note> reversed(List<PcFeed.Note> l) { List<PcFeed.Note> r = new ArrayList<>(l); Collections.reverse(r); return r; }
+    /** Shows the queued notifications once, with a short sound, then they go away by themselves. */
+    private void flushNotes() {
+        if (pendingNotes.isEmpty() || alarmRinging || (state != OrbView.IDLE && state != OrbView.ERROR)) return;
+        notes.clear();
+        for (int i = pendingNotes.size() - 1; i >= 0; i--) notes.add(pendingNotes.get(i));   // newest first
+        pendingNotes.clear();
+        renderNotes();
+        showOnly(notifView);
+        notifySound();
+        ui.removeCallbacks(backToAmbient);
+        ui.removeCallbacks(hideNotes);
+        ui.postDelayed(hideNotes, 7000);
+    }
 
-    private void pruneNotes() {
-        long now = System.currentTimeMillis();
-        boolean changed = false;
-        for (int i = notes.size() - 1; i >= 0; i--)
-            if (now - notes.get(i).shownAt > NOTE_LIFETIME_MS) { notes.remove(i); changed = true; }
-        if (changed) renderNotes();
+    private void notifySound() {
+        try {
+            ToneGenerator t = new ToneGenerator(AudioManager.STREAM_MUSIC, 55);
+            t.startTone(ToneGenerator.TONE_PROP_PROMPT, 220);
+            ui.postDelayed(t::release, 600);
+        } catch (Exception ignored) {}
     }
 
     private void dismissNotes() {
+        ui.removeCallbacks(hideNotes);
         notes.clear();
         renderNotes();
         showAmbient();
@@ -986,7 +1045,7 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
             notifView.addView(row, lp);
         }
         TextView foot = text(13, Clay.FAINT, regular);
-        foot.setText(de() ? "Tippen zum Schließen" : "Tap to dismiss");
+        foot.setText(de() ? "Tippen zum Schließen" : "Tap to close");
         foot.setPadding(4, 4, 0, 0);
         notifView.addView(foot);
     }
@@ -1040,19 +1099,88 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
 
     // ================================================================= alarm
 
-    private void ringAlarm() {
+    private void addTimer(long at, String label, boolean clock) {
+        ui.post(() -> {
+            Timer t = new Timer();
+            t.at = at; t.label = label == null ? "" : label.trim(); t.clock = clock;
+            timers.add(t);
+            Collections.sort(timers, (a, b) -> Long.compare(a.at, b.at));
+            saveTimers();
+            updateTimers();
+        });
+    }
+
+    /** Timers and alarms survive an app restart. */
+    private void saveTimers() {
+        try {
+            JSONArray a = new JSONArray();
+            for (Timer t : timers) a.put(new JSONObject().put("at", t.at).put("label", t.label).put("clock", t.clock));
+            getSharedPreferences("aura", MODE_PRIVATE).edit().putString("timers", a.toString()).apply();
+        } catch (Exception e) { Log.w("Aura", "save timers: " + e); }
+    }
+
+    private void loadTimers() {
+        try {
+            JSONArray a = new JSONArray(getSharedPreferences("aura", MODE_PRIVATE).getString("timers", "[]"));
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                Timer t = new Timer();
+                t.at = o.getLong("at"); t.label = o.optString("label"); t.clock = o.optBoolean("clock");
+                if (t.at > now - 2 * 60 * 1000) timers.add(t);   // something that ran out while the app was down still rings (up to 2 min late)
+            }
+            Collections.sort(timers, (x, y) -> Long.compare(x.at, y.at));
+        } catch (Exception e) { Log.w("Aura", "load timers: " + e); }
+    }
+
+    /** Called every second: ring whatever is due, show the next one in the pill. */
+    private void updateTimers() {
+        long now = System.currentTimeMillis();
+        Timer due = null;
+        for (int i = 0; i < timers.size(); ) {
+            if (timers.get(i).at <= now) { if (due == null) due = timers.get(i); timers.remove(i); }
+            else i++;
+        }
+        if (due != null) { saveTimers(); ringAlarm(due.label, due.clock); }
+        if (alarmRinging) { timerPill.setVisibility(View.VISIBLE); return; }
+        if (timers.isEmpty()) { timerPill.setVisibility(View.GONE); return; }
+        Timer t = timers.get(0);
+        long s = (t.at - now + 999) / 1000;
+        String txt = t.clock ? "⏰ " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(t.at))
+                : (s >= 3600 ? String.format(Locale.US, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+                        : String.format(Locale.US, "%d:%02d", s / 60, s % 60));
+        setPill(txt + (t.label.isEmpty() ? "" : "  ·  " + t.label) + (timers.size() > 1 ? "  +" + (timers.size() - 1) : ""));
+        timerPill.setVisibility(View.VISIBLE);
+    }
+
+    private void ringAlarm(String label, boolean clock) {
         alarmRinging = true;
-        setPill(de() ? "Zeit ist um" + (timerLabel.isEmpty() ? "" : "  ·  " + timerLabel) : "Time's up");
+        ringLabel = label == null ? "" : label;
+        setPill((clock ? (de() ? "Wecker" : "Alarm") : (de() ? "Zeit ist um" : "Time's up")) + (ringLabel.isEmpty() ? "" : "  ·  " + ringLabel));
+        timerPill.setVisibility(View.VISIBLE);
         orb.setState(OrbView.ERROR);
         setHint(de() ? "Tippen, um den Alarm zu stoppen" : "Tap to stop alarm", true);
-        if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 90);
+        // the alarm must be heard: use the alarm stream at full volume (restored afterwards)
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (savedAlarmVol < 0) savedAlarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+            am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+            Log.i("Aura", "alarm volume " + savedAlarmVol + " -> " + am.getStreamVolume(AudioManager.STREAM_ALARM) + " of " + am.getStreamMaxVolume(AudioManager.STREAM_ALARM));
+            if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+        } catch (Exception e) {
+            Log.w("Aura", "alarm tone: " + e);
+            try { if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 100); } catch (Exception ignored) {}
+        }
+        if (music != null) music.duck(true);
+        // a ringing alarm must wake the screen content: show the clock, not an old answer
+        showAmbient();
         beep(0);
     }
 
     private void beep(int n) {
         if (!alarmRinging) return;
-        if (n > 120) { stopAlarm(); return; }
-        tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 600);
+        if (n > 150) { stopAlarm(); return; }   // about 3 minutes
+        try { if (tone != null) tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 700); } catch (Exception ignored) {}
         ui.postDelayed(() -> beep(n + 1), 1200);
     }
 
@@ -1060,7 +1188,11 @@ public class MainActivity extends Activity implements Tools.Host, AudioEngine.Li
         if (!alarmRinging) return;
         alarmRinging = false;
         if (tone != null) tone.stopTone();
-        timerPill.setVisibility(View.GONE);
+        try {
+            if (savedAlarmVol >= 0) ((AudioManager) getSystemService(AUDIO_SERVICE)).setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVol, 0);
+        } catch (Exception ignored) {}
+        savedAlarmVol = -1;
+        updateTimers();
         setState(state);
     }
 

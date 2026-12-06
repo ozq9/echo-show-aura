@@ -29,6 +29,8 @@ final class Tools {
     interface Host {
         void showCard(Card c);
         void setTimer(long seconds, String label);
+        void setAlarm(long atMillis, String label);
+        String timersSummary();
         void cancelTimer();
         void setVolume(int level0to10);
         void status(String text);
@@ -64,7 +66,11 @@ final class Tools {
             JSONObject t = props("seconds", "integer", "duration in seconds");
             t.getJSONObject("properties").put("label", new JSONObject().put("type", "string").put("description", "short name, e.g. Pasta"));
             a.put(fn("set_timer", "Start a countdown timer.", t, "seconds"));
-            a.put(fn("cancel_timer", "Cancel the running timer or stop a ringing alarm.", new JSONObject().put("type", "object").put("properties", new JSONObject())));
+            JSONObject al = props("time", "string", "clock time in 24h format HH:mm, e.g. 07:00 or 18:30");
+            al.getJSONObject("properties").put("label", new JSONObject().put("type", "string").put("description", "short name, e.g. Aufstehen"));
+            a.put(fn("set_alarm", "Set an alarm for a clock time (the next time it occurs, today or tomorrow). For 'Wecker um 7 Uhr', 'weck mich um 6:30'.", al, "time"));
+            a.put(fn("list_timers", "List the timers and alarms that are set.", new JSONObject().put("type", "object").put("properties", new JSONObject())));
+            a.put(fn("cancel_timer", "Cancel all timers and alarms, or stop a ringing alarm.", new JSONObject().put("type", "object").put("properties", new JSONObject())));
             a.put(fn("set_volume", "Set speaker volume.", props("level", "integer", "0 (mute) to 10 (max)"), "level"));
             JSONObject card = new JSONObject().put("type", "object").put("properties", new JSONObject()
                     .put("title", new JSONObject().put("type", "string"))
@@ -134,7 +140,21 @@ final class Tools {
                     host.setTimer(s, a.optString("label", ""));
                     return "timer started for " + s + " seconds";
                 }
-                case "cancel_timer": host.cancelTimer(); return "timer cancelled";
+                case "set_alarm": {
+                    java.util.regex.Matcher tm = Pattern.compile("(\\d{1,2})\\s*[:.hH]?\\s*(\\d{2})?").matcher(a.optString("time", ""));
+                    if (!tm.find()) return "error: time must look like 07:30";
+                    int hh = Integer.parseInt(tm.group(1)), mm = tm.group(2) == null ? 0 : Integer.parseInt(tm.group(2));
+                    if (hh > 23 || mm > 59) return "error: invalid time";
+                    java.util.Calendar c = java.util.Calendar.getInstance();
+                    c.set(java.util.Calendar.HOUR_OF_DAY, hh); c.set(java.util.Calendar.MINUTE, mm);
+                    c.set(java.util.Calendar.SECOND, 0); c.set(java.util.Calendar.MILLISECOND, 0);
+                    if (c.getTimeInMillis() <= System.currentTimeMillis() + 1000) c.add(java.util.Calendar.DAY_OF_YEAR, 1);
+                    host.setAlarm(c.getTimeInMillis(), a.optString("label", ""));
+                    long mins = (c.getTimeInMillis() - System.currentTimeMillis()) / 60000;
+                    return String.format(Locale.US, "alarm set for %02d:%02d (in %d h %d min)", hh, mm, mins / 60, mins % 60);
+                }
+                case "list_timers": return host.timersSummary();
+                case "cancel_timer": host.cancelTimer(); return "all timers and alarms cancelled";
                 case "set_volume": host.setVolume(a.optInt("level", 5)); return "volume set";
                 case "show_card": {
                     Card c = new Card();
