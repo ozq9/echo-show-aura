@@ -11,9 +11,9 @@ import ctypes, io, time
 from ctypes import wintypes
 
 try:
-    from PIL import Image, ImageGrab
+    from PIL import Image, ImageDraw, ImageGrab
 except Exception as _e:               # the helper keeps working without it
-    Image = ImageGrab = None
+    Image = ImageDraw = ImageGrab = None
     PIL_ERROR = str(_e)
 
 try:                                   # physical pixels, so monitor and window rectangles match what ImageGrab sees
@@ -55,6 +55,39 @@ user32.SetForegroundWindow.argtypes = [HWND]
 user32.GetForegroundWindow.restype = HWND
 user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
 dwm.DwmGetWindowAttribute.argtypes = [HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hCursor", ctypes.c_void_p),
+                ("ptScreenPos", wintypes.POINT)]
+
+
+user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+
+
+def cursor_pos():
+    """Screen position of the mouse pointer if it is visible, else None (ImageGrab does not capture the pointer)."""
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if user32.GetCursorInfo(ctypes.byref(ci)) and ci.flags & 1:   # CURSOR_SHOWING
+        return ci.ptScreenPos.x, ci.ptScreenPos.y
+    return None
+
+
+def draw_cursor(img, rect, scale):
+    """Paint an arrow pointer where the mouse is (before the frame is scaled down)."""
+    pos = cursor_pos()
+    if pos is None:
+        return
+    x, y = pos[0] - rect[0], pos[1] - rect[1]
+    if not (0 <= x < img.width and 0 <= y < img.height):
+        return
+    k = max(1.0, 22 / scale) / 19.0                      # about 22 px tall on the Echo's screen
+    arrow = [(0, 0), (0, 16), (4, 12), (7, 19), (10, 18), (7, 11), (12, 11)]
+    pts = [(x + px * k, y + py * k) for px, py in arrow]
+    d = ImageDraw.Draw(img)
+    d.polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
+    d.line(pts + [pts[0]], fill=(0, 0, 0), width=max(1, int(k * 1.2)))
+
 
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x80, 0x40000
@@ -196,7 +229,9 @@ class Screen:
         interval = 1.0 / fps
         while True:
             t0 = time.time()
-            img = ImageGrab.grab(bbox=rect, all_screens=True).convert("RGB").resize(size, Image.BILINEAR)
+            img = ImageGrab.grab(bbox=rect, all_screens=True).convert("RGB")
+            draw_cursor(img, rect, scale)
+            img = img.resize(size, Image.BILINEAR)
             if size != (width, height):
                 canvas = Image.new("RGB", (width, height))
                 canvas.paste(img, pad)
